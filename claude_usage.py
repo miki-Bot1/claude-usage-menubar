@@ -166,6 +166,29 @@ def fmt_reset_time(resets_at, show_time=True):
         return ""
 
 
+def fmt_time_left(resets_at, with_days=False):
+    """Countdown to reset, e.g. '2h 15m left (3am)' or '1d 16h left (...)'."""
+    if not resets_at:
+        return "—"
+    try:
+        reset = datetime.fromisoformat(resets_at)
+        now = datetime.now(timezone.utc)
+        secs = int((reset - now).total_seconds())
+        clock = reset.astimezone().strftime("%-I:%M%p").lower()
+        if secs <= 0:
+            return f"now ({clock})"
+        h, rem = divmod(secs, 3600)
+        m = rem // 60
+        if with_days and h >= 24:
+            d, h = divmod(h, 24)
+            left = f"{d}d {h}h"
+        else:
+            left = f"{h}h {m}m" if h else f"{m}m"
+        return f"{left} left ({clock})"
+    except Exception:
+        return "—"
+
+
 def highest_utilization(usage):
     """Get the highest utilization percentage from usage data."""
     if not usage:
@@ -189,37 +212,33 @@ class ClaudeUsageApp(rumps.App):
     def __init__(self):
         super().__init__("⌘", quit_button=None)
 
-        # Build menu structure
+        # Build menu structure — session + weekly bars, then Quit
         self.menu = [
-            rumps.MenuItem("session_header", callback=None),
             rumps.MenuItem("session_bar", callback=None),
             rumps.MenuItem("session_reset", callback=None),
             None,
-            rumps.MenuItem("week_header", callback=None),
             rumps.MenuItem("week_bar", callback=None),
             rumps.MenuItem("week_reset", callback=None),
             None,
-            rumps.MenuItem("sonnet_header", callback=None),
-            rumps.MenuItem("sonnet_bar", callback=None),
-            rumps.MenuItem("sonnet_reset", callback=None),
-            None,
-            rumps.MenuItem("extra_header", callback=None),
-            rumps.MenuItem("extra_bar", callback=None),
-            rumps.MenuItem("extra_detail", callback=None),
-            None,
-            rumps.MenuItem("status_line", callback=None),
-            None,
-            rumps.MenuItem("Refresh", callback=self.manual_refresh),
             rumps.MenuItem("Quit", callback=rumps.quit_application),
         ]
 
         self._usage = None
         self._last_error = None
-        self.refresh(None)
 
-        # Auto-refresh every 60 seconds
-        self.timer = rumps.Timer(self.refresh, 60)
+        # Adaptive polling: 180s until first success, then 600s steady.
+        # The /api/oauth/usage endpoint rate-limits aggressively (shared with
+        # Claude Code itself), so poll gently to avoid tripping a sticky 429.
+        # Timer must exist before the first refresh() — refresh() reads it.
+        self.timer = rumps.Timer(self.refresh, 180)
+        self.refresh(None)
         self.timer.start()
+
+        # Local countdown ticker — recomputes "time left" from cached data
+        # every 60s with NO API call, so it stays minute-fresh without
+        # tripping the usage-endpoint rate limit.
+        self.tick = rumps.Timer(lambda _: self.update_display(), 60)
+        self.tick.start()
 
     def manual_refresh(self, sender):
         self.refresh(sender)
@@ -229,6 +248,11 @@ class ClaudeUsageApp(rumps.App):
         if usage:
             self._usage = usage
             self._last_error = None
+            # Got data — settle into slow polling to avoid rate limits
+            if self.timer.interval < 600:
+                self.timer.stop()
+                self.timer.interval = 600
+                self.timer.start()
         elif self._usage is None:
             self._last_error = "Could not fetch usage"
 
@@ -238,84 +262,31 @@ class ClaudeUsageApp(rumps.App):
         usage = self._usage
 
         if not usage:
-            self.title = "⌘ ?"
-            self.menu["status_line"].title = self._last_error or "No data"
+            # No successful fetch yet (e.g. rate-limited on startup); keep waiting
+            self.title = "⌘ …"
             return
 
-        # Menu bar: show highest utilization with compact bar
-        top_pct = highest_utilization(usage)
-        self.title = f"{compact_bar(top_pct, 8)} {int(top_pct)}%"
-
-        # Current session (5-hour window)
+        # Menu bar: current session (5-hour window) usage
         five = usage.get("five_hour")
         if five and five.get("utilization") is not None:
             pct = five["utilization"]
-            self.menu["session_header"].title = f"Current session"
-            self.menu["session_bar"].title = f"  {progress_bar(pct)} {int(pct)}%"
-            self.menu["session_reset"].title = f"  {fmt_reset_time(five.get('resets_at'))}"
+            self.title = f"{compact_bar(pct, 8)} {int(pct)}%"
+            self.menu["session_bar"].title = f"Session  {progress_bar(pct)} {int(pct)}%"
+            self.menu["session_reset"].title = f"   ↻ {fmt_time_left(five.get('resets_at'))}"
         else:
-            self.menu["session_header"].title = "Current session"
-            self.menu["session_bar"].title = "  No limit data"
+            self.title = "⌘ ?"
+            self.menu["session_bar"].title = "Session  No data"
             self.menu["session_reset"].title = ""
 
-        # Current week (all models)
+        # Weekly (all models)
         week = usage.get("seven_day")
         if week and week.get("utilization") is not None:
-            pct = week["utilization"]
-            self.menu["week_header"].title = f"Current week (all models)"
-            self.menu["week_bar"].title = f"  {progress_bar(pct)} {int(pct)}%"
-            self.menu["week_reset"].title = f"  {fmt_reset_time(week.get('resets_at'))}"
+            wpct = week["utilization"]
+            self.menu["week_bar"].title = f"Week     {progress_bar(wpct)} {int(wpct)}%"
+            self.menu["week_reset"].title = f"   ↻ {fmt_time_left(week.get('resets_at'), with_days=True)}"
         else:
-            self.menu["week_header"].title = "Current week (all models)"
-            self.menu["week_bar"].title = "  No limit data"
+            self.menu["week_bar"].title = "Week     No data"
             self.menu["week_reset"].title = ""
-
-        # Current week (Sonnet only)
-        sonnet = usage.get("seven_day_sonnet")
-        if sonnet and sonnet.get("utilization") is not None:
-            pct = sonnet["utilization"]
-            self.menu["sonnet_header"].title = f"Current week (Sonnet only)"
-            self.menu["sonnet_bar"].title = f"  {progress_bar(pct)} {int(pct)}%"
-            reset = fmt_reset_time(sonnet.get("resets_at"))
-            self.menu["sonnet_reset"].title = f"  {reset}" if reset else ""
-        else:
-            self.menu["sonnet_header"].title = "Current week (Sonnet only)"
-            self.menu["sonnet_bar"].title = "  No limit data"
-            self.menu["sonnet_reset"].title = ""
-
-        # Extra usage
-        extra = usage.get("extra_usage")
-        if extra and extra.get("is_enabled"):
-            if extra.get("monthly_limit") is not None and extra.get("utilization") is not None:
-                pct = extra["utilization"]
-                used = extra.get("used_credits", 0) / 100
-                limit = extra["monthly_limit"] / 100
-                self.menu["extra_header"].title = "Extra usage"
-                self.menu["extra_bar"].title = f"  {progress_bar(pct)} {int(pct)}%"
-                # Calculate reset (first of next month)
-                now = datetime.now(timezone.utc)
-                if now.month == 12:
-                    reset_date = now.replace(year=now.year + 1, month=1, day=1)
-                else:
-                    reset_date = now.replace(month=now.month + 1, day=1)
-                reset_str = fmt_reset_time(reset_date.isoformat(), show_time=False)
-                self.menu["extra_detail"].title = f"  ${used:.2f} / ${limit:.2f} spent  ·  {reset_str}"
-            elif extra.get("monthly_limit") is None:
-                self.menu["extra_header"].title = "Extra usage"
-                self.menu["extra_bar"].title = "  Unlimited"
-                self.menu["extra_detail"].title = ""
-            else:
-                self.menu["extra_header"].title = "Extra usage"
-                self.menu["extra_bar"].title = ""
-                self.menu["extra_detail"].title = ""
-        else:
-            self.menu["extra_header"].title = "Extra usage"
-            self.menu["extra_bar"].title = "  Not enabled"
-            self.menu["extra_detail"].title = ""
-
-        # Status line
-        now = datetime.now()
-        self.menu["status_line"].title = f"Updated {now.strftime('%-I:%M%p').lower()}"
 
 
 if __name__ == "__main__":
