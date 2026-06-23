@@ -10,7 +10,6 @@ import subprocess
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
-from pathlib import Path
 
 import rumps
 
