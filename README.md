@@ -11,10 +11,9 @@ A macOS menu bar app that shows your Claude Code usage limits — the same data 
 **Click to expand**:
 - **Current session** — 5-hour rolling window utilization + reset time
 - **Current week (all models)** — 7-day utilization + reset date
-- **Current week (Sonnet only)** — Sonnet-specific limit
-- **Extra usage** — spending vs monthly cap + reset date
+- **Current week (model-scoped)** — the premium-model weekly cap (e.g. `Fable`), read from the `weekly_scoped` entry of the API's `limits` array
 
-Auto-refreshes every 60 seconds.
+Auto-refreshes usage every ~3–10 minutes (the endpoint rate-limits); the reset countdown ticks locally every 60 seconds.
 
 ## Requirements
 
