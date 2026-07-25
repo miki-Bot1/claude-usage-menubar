@@ -6,7 +6,9 @@ and displays progress bars in the macOS menu bar.
 """
 
 import json
+import os
 import subprocess
+import tempfile
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
@@ -24,6 +26,16 @@ BETA_HEADER = "oauth-2025-04-20"
 BAR_WIDTH = 25
 BAR_FILL = "█"
 BAR_EMPTY = "░"
+
+# Shared quota cache. /api/oauth/usage 429s easily and is shared with Claude Code
+# itself, so every local tool that wants the numbers reads THIS file first and
+# only calls the API when it is stale (hq-quota.mjs is the other consumer).
+CACHE_PATH = os.environ.get(
+    "CLAUDE_USAGE_CACHE", os.path.expanduser("~/.cache/claude-usage.json")
+)
+CACHE_TTL_SEC = 570  # just under the 600 s poll interval of both consumers
+# Data older than this is called out in the menu bar instead of being drawn as if fresh.
+STALE_AFTER_SEC = 1200
 
 
 def get_keychain_account():
@@ -44,22 +56,57 @@ def get_keychain_account():
     return None
 
 
-def read_credentials():
-    """Read OAuth credentials from the macOS keychain."""
-    account = get_keychain_account()
-    if not account:
-        return None
+def keychain_accounts():
+    """Every account holding an item of KEYCHAIN_SERVICE, most likely first.
+
+    There can be more than one: an MCP OAuth writer created a second item
+    (acct "unknown") on 2026-07-25 that shadowed the real Claude Code item
+    (acct = login user) in find-generic-password, and the app silently went
+    blind. So collect candidates and let read_credentials pick the right one.
+    """
+    accounts = []
+
+    def add(a):
+        if a and a not in accounts:
+            accounts.append(a)
+
+    add(get_keychain_account())
     try:
-        result = subprocess.run(
-            ["security", "find-generic-password",
-             "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-            capture_output=True, text=True,
-        )
-        if result.returncode == 0:
-            return json.loads(result.stdout.strip())
-        return None
-    except (json.JSONDecodeError, Exception):
-        return None
+        add(os.getlogin())
+    except Exception:
+        add(os.environ.get("USER"))
+    # Attribute-only dump: no password prompt, lists every matching item.
+    try:
+        out = subprocess.run(["security", "dump-keychain"], capture_output=True, text=True).stdout
+        last_acct = None
+        for line in out.splitlines():
+            if '"acct"' in line:
+                last_acct = line.split("=", 1)[-1].strip().strip('"')
+            elif '"svce"' in line and KEYCHAIN_SERVICE in line:
+                add(last_acct)
+    except Exception:
+        pass
+    return accounts
+
+
+def read_credentials():
+    """Read Claude Code OAuth credentials from the macOS keychain."""
+    for account in keychain_accounts():
+        try:
+            result = subprocess.run(
+                ["security", "find-generic-password",
+                 "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
+                capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                continue
+            data = json.loads(result.stdout.strip())
+        except Exception:
+            continue
+        # Only the item that actually carries the subscription token is useful.
+        if isinstance(data, dict) and data.get("claudeAiOauth", {}).get("accessToken"):
+            return data
+    return None
 
 
 def refresh_token(creds):
@@ -109,11 +156,54 @@ def get_access_token():
     return new_token or token
 
 
-def fetch_usage():
-    """Fetch usage data from the Anthropic API."""
+def read_cache():
+    """(usage, fetched_at) from the shared cache, or (None, None)."""
+    try:
+        with open(CACHE_PATH) as f:
+            data = json.load(f)
+        usage = data.get("usage")
+        fetched_at = datetime.fromisoformat(data["fetchedAt"])
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        if usage:
+            return usage, fetched_at
+    except Exception:
+        pass
+    return None, None
+
+
+def write_cache(usage):
+    """Publish a fresh reading for every other quota consumer on this Mac."""
+    try:
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        payload = {
+            "version": 1,
+            "fetchedAt": datetime.now(timezone.utc).isoformat(),
+            "source": "claude-usage-menubar",
+            "usage": usage,
+        }
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CACHE_PATH), prefix=".claude-usage-")
+        with os.fdopen(fd, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, CACHE_PATH)
+    except Exception:
+        pass  # cache is an optimisation, never a reason to fail a refresh
+
+
+def fetch_usage(allow_cache=True):
+    """Return (usage, fetched_at, error).
+
+    error is None on success; on failure usage is None and error is a short
+    human-readable reason, so the UI can say WHY the number stopped moving.
+    """
+    if allow_cache:
+        usage, fetched_at = read_cache()
+        if usage and (datetime.now(timezone.utc) - fetched_at).total_seconds() < CACHE_TTL_SEC:
+            return usage, fetched_at, None
+
     token = get_access_token()
     if not token:
-        return None
+        return None, None, "нет токена (Keychain)"
 
     req = urllib.request.Request(
         USAGE_ENDPOINT,
@@ -125,11 +215,13 @@ def fetch_usage():
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read())
-    except urllib.error.HTTPError:
-        return None
-    except Exception:
-        return None
+            usage = json.loads(resp.read())
+        write_cache(usage)
+        return usage, datetime.now(timezone.utc), None
+    except urllib.error.HTTPError as e:
+        return None, None, f"HTTP {e.code}"
+    except Exception as e:
+        return None, None, f"{type(e).__name__}"
 
 
 def progress_bar(pct, width=BAR_WIDTH):
@@ -200,6 +292,28 @@ def highest_utilization(usage):
     return max(vals) if vals else 0
 
 
+def scoped_weekly(usage):
+    """Return the model-scoped weekly limit (e.g. Fable) from the limits array.
+
+    The premium-model weekly cap isn't in the top-level seven_day_* keys
+    (those are null); it lives in `limits` as kind == "weekly_scoped" with
+    scope.model.display_name naming the model.
+    """
+    if not usage:
+        return None
+    for lim in usage.get("limits") or []:
+        if lim.get("kind") == "weekly_scoped" and lim.get("scope"):
+            model = lim["scope"].get("model") or {}
+            name = model.get("display_name")
+            if name:
+                return {
+                    "name": name,
+                    "utilization": lim.get("percent"),
+                    "resets_at": lim.get("resets_at"),
+                }
+    return None
+
+
 def compact_bar(pct, width=10):
     """Short progress bar for the menu bar title."""
     pct = max(0, min(100, pct))
@@ -213,17 +327,24 @@ class ClaudeUsageApp(rumps.App):
 
         # Build menu structure — session + weekly bars, then Quit
         self.menu = [
+            rumps.MenuItem("status", callback=None),
+            None,
             rumps.MenuItem("session_bar", callback=None),
             rumps.MenuItem("session_reset", callback=None),
             None,
             rumps.MenuItem("week_bar", callback=None),
             rumps.MenuItem("week_reset", callback=None),
             None,
+            rumps.MenuItem("fable_bar", callback=None),
+            rumps.MenuItem("fable_reset", callback=None),
+            None,
+            rumps.MenuItem("Обновить сейчас", callback=self.manual_refresh),
             rumps.MenuItem("Quit", callback=rumps.quit_application),
         ]
 
         self._usage = None
         self._last_error = None
+        self._fetched_at = None  # when the displayed numbers were actually read
 
         # Adaptive polling: 180s until first success, then 600s steady.
         # The /api/oauth/usage endpoint rate-limits aggressively (shared with
@@ -240,40 +361,76 @@ class ClaudeUsageApp(rumps.App):
         self.tick.start()
 
     def manual_refresh(self, sender):
-        self.refresh(sender)
+        self.refresh(sender, allow_cache=False)
 
-    def refresh(self, sender):
-        usage = fetch_usage()
+    def refresh(self, sender, allow_cache=True):
+        usage, fetched_at, error = fetch_usage(allow_cache=allow_cache)
         if usage:
             self._usage = usage
+            self._fetched_at = fetched_at
             self._last_error = None
             # Got data — settle into slow polling to avoid rate limits
             if self.timer.interval < 600:
                 self.timer.stop()
                 self.timer.interval = 600
                 self.timer.start()
-        elif self._usage is None:
-            self._last_error = "Could not fetch usage"
+        else:
+            # Keep the old numbers on screen, but remember that they are old and
+            # why — silently redrawing a stale percent is the failure this app
+            # exists to prevent.
+            self._last_error = error or "не удалось получить данные"
 
         self.update_display()
 
+    def _age_sec(self):
+        if not self._fetched_at:
+            return None
+        return (datetime.now(timezone.utc) - self._fetched_at).total_seconds()
+
+    @staticmethod
+    def _fmt_age(secs):
+        if secs is None:
+            return "?"
+        mins = int(secs // 60)
+        if mins < 60:
+            return f"{mins}м"
+        return f"{mins // 60}ч {mins % 60}м"
+
     def update_display(self):
         usage = self._usage
+        age = self._age_sec()
+        stale = age is not None and age > STALE_AFTER_SEC
+
+        # One status line that always tells the truth about the data on screen.
+        if not usage:
+            self.menu["status"].title = f"⚠ нет данных — {self._last_error or 'ожидание'}"
+        elif self._last_error:
+            self.menu["status"].title = (
+                f"⚠ {self._last_error} · данные {self._fmt_age(age)} назад"
+            )
+        elif stale:
+            self.menu["status"].title = f"⚠ данные {self._fmt_age(age)} назад"
+        else:
+            self.menu["status"].title = f"Обновлено {self._fmt_age(age)} назад"
 
         if not usage:
-            # No successful fetch yet (e.g. rate-limited on startup); keep waiting
-            self.title = "⌘ …"
+            # No successful fetch yet (e.g. rate-limited on startup)
+            self.title = "⌘ ⚠" if self._last_error else "⌘ …"
             return
+
+        # A stale or failing reading must LOOK different, not just sit there.
+        warn = "⚠ " if (stale or self._last_error) else ""
+        suffix = f" ({self._fmt_age(age)})" if (stale or self._last_error) else ""
 
         # Menu bar: current session (5-hour window) usage
         five = usage.get("five_hour")
         if five and five.get("utilization") is not None:
             pct = five["utilization"]
-            self.title = f"{compact_bar(pct, 8)} {int(pct)}%"
+            self.title = f"{warn}{compact_bar(pct, 8)} {int(pct)}%{suffix}"
             self.menu["session_bar"].title = f"Session  {progress_bar(pct)} {int(pct)}%"
             self.menu["session_reset"].title = f"   ↻ {fmt_time_left(five.get('resets_at'))}"
         else:
-            self.title = "⌘ ?"
+            self.title = f"{warn}⌘ ?"
             self.menu["session_bar"].title = "Session  No data"
             self.menu["session_reset"].title = ""
 
@@ -286,6 +443,17 @@ class ClaudeUsageApp(rumps.App):
         else:
             self.menu["week_bar"].title = "Week     No data"
             self.menu["week_reset"].title = ""
+
+        # Model-scoped weekly cap (e.g. Fable premium limit)
+        scoped = scoped_weekly(usage)
+        if scoped and scoped.get("utilization") is not None:
+            spct = scoped["utilization"]
+            label = scoped["name"]
+            self.menu["fable_bar"].title = f"{label:<9}{progress_bar(spct)} {int(spct)}%"
+            self.menu["fable_reset"].title = f"   ↻ {fmt_time_left(scoped.get('resets_at'), with_days=True)}"
+        else:
+            self.menu["fable_bar"].title = "Fable    No data"
+            self.menu["fable_reset"].title = ""
 
 
 if __name__ == "__main__":
