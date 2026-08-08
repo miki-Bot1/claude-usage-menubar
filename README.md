@@ -12,6 +12,7 @@ A macOS menu bar app that shows your Claude Code usage limits — the same data 
 - **Current session** — 5-hour rolling window utilization + reset time
 - **Current week (all models)** — 7-day utilization + reset date
 - **Current week (model-scoped)** — the premium-model weekly cap (e.g. `Fable`), read from the `weekly_scoped` entry of the API's `limits` array
+- **Subscription** — plan name plus the next renewal date and days left (e.g. `Max 20x · продление 19 авг (11 дн)`), from `/api/oauth/profile`. The API exposes no end date, only `subscription_created_at`, so the renewal is the monthly anniversary of that date (Stripe-style: a 31st anchor clamps to Feb 28 but returns to the 31st in March). During a Claude Code trial the real `claude_code_trial_ends_at` is shown instead, and a non-`active` subscription status is flagged with `⚠`.
 
 Auto-refreshes usage every ~3–10 minutes (the endpoint rate-limits); the reset countdown ticks locally every 60 seconds.
 
@@ -74,8 +75,9 @@ launchctl load ~/Library/LaunchAgents/com.claude-usage.plist
 ## How it works
 
 1. Reads your Claude Code OAuth token from the macOS Keychain (the same credentials Claude Code stores when you log in)
-2. Calls the Anthropic usage API (`/api/oauth/usage`) — the same endpoint that powers `/usage` in Claude Code
+2. Calls the Anthropic usage API (`/api/oauth/usage`) — the same endpoint that powers `/usage` in Claude Code — and `/api/oauth/profile` for the plan and subscription dates (cached 6 h, since that data changes at most monthly)
 3. Displays the utilization percentages and reset times in the menu bar
+4. Keeps showing the last known numbers when a call fails (the endpoint 429s easily), stamped with their age and the error, instead of blanking the panel
 
 No API keys or secrets are stored in the code. Authentication piggybacks on your existing Claude Code login.
 

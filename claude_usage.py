@@ -5,6 +5,7 @@ Fetches usage data from the Anthropic API (same as /usage in Claude Code)
 and displays progress bars in the macOS menu bar.
 """
 
+import calendar
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ import rumps
 KEYCHAIN_SERVICE = "Claude Code-credentials"
 API_BASE = "https://api.anthropic.com"
 USAGE_ENDPOINT = f"{API_BASE}/api/oauth/usage"
+PROFILE_ENDPOINT = f"{API_BASE}/api/oauth/profile"
 TOKEN_ENDPOINT = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 BETA_HEADER = "oauth-2025-04-20"
@@ -36,6 +38,16 @@ CACHE_PATH = os.environ.get(
 CACHE_TTL_SEC = 570  # just under the 600 s poll interval of both consumers
 # Data older than this is called out in the menu bar instead of being drawn as if fresh.
 STALE_AFTER_SEC = 1200
+
+# Plan / billing data lives on a different endpoint and changes at most monthly,
+# so it gets its own file and a much longer TTL — no reason to spend requests on it.
+PROFILE_CACHE_PATH = os.environ.get(
+    "CLAUDE_PROFILE_CACHE", os.path.expanduser("~/.cache/claude-profile.json")
+)
+PROFILE_CACHE_TTL_SEC = 6 * 3600
+
+RU_MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн",
+             "июл", "авг", "сен", "окт", "ноя", "дек"]
 
 
 def get_keychain_account():
@@ -156,38 +168,61 @@ def get_access_token():
     return new_token or token
 
 
-def read_cache():
-    """(usage, fetched_at) from the shared cache, or (None, None)."""
+def read_cache(path=CACHE_PATH, key="usage"):
+    """(payload, fetched_at) from a shared cache file, or (None, None)."""
     try:
-        with open(CACHE_PATH) as f:
+        with open(path) as f:
             data = json.load(f)
-        usage = data.get("usage")
+        payload = data.get(key)
         fetched_at = datetime.fromisoformat(data["fetchedAt"])
         if fetched_at.tzinfo is None:
             fetched_at = fetched_at.replace(tzinfo=timezone.utc)
-        if usage:
-            return usage, fetched_at
+        if payload:
+            return payload, fetched_at
     except Exception:
         pass
     return None, None
 
 
-def write_cache(usage):
+def write_cache(payload, path=CACHE_PATH, key="usage"):
     """Publish a fresh reading for every other quota consumer on this Mac."""
     try:
-        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
-        payload = {
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        body = {
             "version": 1,
             "fetchedAt": datetime.now(timezone.utc).isoformat(),
             "source": "claude-usage-menubar",
-            "usage": usage,
+            key: payload,
         }
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(CACHE_PATH), prefix=".claude-usage-")
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".claude-usage-")
         with os.fdopen(fd, "w") as f:
-            json.dump(payload, f)
-        os.replace(tmp, CACHE_PATH)
+            json.dump(body, f)
+        os.replace(tmp, path)
     except Exception:
         pass  # cache is an optimisation, never a reason to fail a refresh
+
+
+def api_get(url):
+    """(data, error) from an OAuth-authenticated GET. error is a short reason."""
+    token = get_access_token()
+    if not token:
+        return None, "нет токена (Keychain)"
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "anthropic-beta": BETA_HEADER,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read()), None
+    except urllib.error.HTTPError as e:
+        return None, f"HTTP {e.code}"
+    except Exception as e:
+        return None, f"{type(e).__name__}"
 
 
 def fetch_usage(allow_cache=True):
@@ -201,27 +236,29 @@ def fetch_usage(allow_cache=True):
         if usage and (datetime.now(timezone.utc) - fetched_at).total_seconds() < CACHE_TTL_SEC:
             return usage, fetched_at, None
 
-    token = get_access_token()
-    if not token:
-        return None, None, "нет токена (Keychain)"
+    usage, error = api_get(USAGE_ENDPOINT)
+    if error:
+        # Serve the stale cache anyway — the UI stamps its age and flags the
+        # error, and old numbers beat a blank panel after a 429 on startup.
+        stale, fetched_at = read_cache()
+        return stale, fetched_at, error
+    write_cache(usage)
+    return usage, datetime.now(timezone.utc), None
 
-    req = urllib.request.Request(
-        USAGE_ENDPOINT,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "anthropic-beta": BETA_HEADER,
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            usage = json.loads(resp.read())
-        write_cache(usage)
-        return usage, datetime.now(timezone.utc), None
-    except urllib.error.HTTPError as e:
-        return None, None, f"HTTP {e.code}"
-    except Exception as e:
-        return None, None, f"{type(e).__name__}"
+
+def fetch_profile(allow_cache=True):
+    """Return (profile, error) for the plan/subscription block."""
+    if allow_cache:
+        profile, fetched_at = read_cache(PROFILE_CACHE_PATH, "profile")
+        age = (datetime.now(timezone.utc) - fetched_at).total_seconds() if profile else None
+        if profile and age < PROFILE_CACHE_TTL_SEC:
+            return profile, None
+
+    profile, error = api_get(PROFILE_ENDPOINT)
+    if error:
+        return None, error
+    write_cache(profile, PROFILE_CACHE_PATH, "profile")
+    return profile, None
 
 
 def progress_bar(pct, width=BAR_WIDTH):
@@ -278,6 +315,102 @@ def fmt_time_left(resets_at, with_days=False):
         return f"{left} left ({clock})"
     except Exception:
         return "—"
+
+
+def parse_ts(value):
+    """Parse an API timestamp into an aware UTC datetime, or None."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except Exception:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+
+
+def add_months(dt, n):
+    """dt shifted n months, clamped to the last day of shorter months."""
+    month_index = dt.month - 1 + n
+    year, month = dt.year + month_index // 12, month_index % 12 + 1
+    return dt.replace(year=year, month=month, day=min(dt.day, calendar.monthrange(year, month)[1]))
+
+
+def next_renewal(started_at, now=None):
+    """Next monthly billing anniversary strictly after `now` (user is on monthly).
+
+    Every candidate is computed from the ORIGINAL start date, so a 31st anchor
+    that gets clamped to Feb 28 still bills on the 31st in March — same as Stripe.
+    """
+    start = parse_ts(started_at)
+    if not start:
+        return None
+    now = now or datetime.now(timezone.utc)
+    for n in range(1200):  # 100 years of monthly cycles is a safe ceiling
+        candidate = add_months(start, n)
+        if candidate > now:
+            return candidate
+    return None
+
+
+def fmt_date_ru(dt):
+    """'19 авг', with the year appended when it isn't the current one."""
+    local = dt.astimezone()
+    text = f"{local.day} {RU_MONTHS[local.month - 1]}"
+    return text if local.year == datetime.now().year else f"{text} {local.year}"
+
+
+def fmt_days_left(dt):
+    """'сегодня' / 'завтра' / '11 дн' — whole local days until dt."""
+    days = (dt.astimezone().date() - datetime.now().date()).days
+    if days <= 0:
+        return "сегодня"
+    if days == 1:
+        return "завтра"
+    return f"{days} дн"
+
+
+def plan_label(profile):
+    """Human plan name, e.g. 'Max 20x'."""
+    org = (profile or {}).get("organization") or {}
+    account = (profile or {}).get("account") or {}
+    tier = org.get("rate_limit_tier") or ""
+    for needle, label in (("max_20x", "Max 20x"), ("max_5x", "Max 5x"),
+                          ("team", "Team"), ("enterprise", "Enterprise"),
+                          ("pro", "Pro"), ("free", "Free")):
+        if needle in tier:
+            return label
+    if account.get("has_claude_max"):
+        return "Max"
+    if account.get("has_claude_pro"):
+        return "Pro"
+    return (org.get("organization_type") or "Claude").replace("claude_", "").title()
+
+
+def subscription_line(profile):
+    """(text, warn) for the subscription row, or (None, False) with no profile.
+
+    The API exposes no explicit end date — only when the subscription started —
+    so the renewal date is the monthly anniversary of that. A trial DOES carry a
+    real end date, and that one wins because it is the date that actually bites.
+    """
+    if not profile:
+        return None, False
+    org = profile.get("organization") or {}
+    plan = plan_label(profile)
+
+    trial_end = parse_ts(org.get("claude_code_trial_ends_at"))
+    if trial_end:
+        left = fmt_days_left(trial_end)
+        return f"{plan} · триал до {fmt_date_ru(trial_end)} ({left})", left in ("сегодня", "завтра")
+
+    status = org.get("subscription_status")
+    renewal = next_renewal(org.get("subscription_created_at"))
+    if status and status != "active":
+        tail = f" · до {fmt_date_ru(renewal)} ({fmt_days_left(renewal)})" if renewal else ""
+        return f"{plan} · {status}{tail}", True
+    if not renewal:
+        return plan, False
+    return f"{plan} · продление {fmt_date_ru(renewal)} ({fmt_days_left(renewal)})", False
 
 
 def highest_utilization(usage):
@@ -338,11 +471,14 @@ class ClaudeUsageApp(rumps.App):
             rumps.MenuItem("fable_bar", callback=None),
             rumps.MenuItem("fable_reset", callback=None),
             None,
+            rumps.MenuItem("subscription", callback=None),
+            None,
             rumps.MenuItem("Обновить сейчас", callback=self.manual_refresh),
             rumps.MenuItem("Quit", callback=rumps.quit_application),
         ]
 
         self._usage = None
+        self._profile = None
         self._last_error = None
         self._fetched_at = None  # when the displayed numbers were actually read
 
@@ -368,17 +504,23 @@ class ClaudeUsageApp(rumps.App):
         if usage:
             self._usage = usage
             self._fetched_at = fetched_at
-            self._last_error = None
-            # Got data — settle into slow polling to avoid rate limits
-            if self.timer.interval < 600:
-                self.timer.stop()
-                self.timer.interval = 600
-                self.timer.start()
-        else:
-            # Keep the old numbers on screen, but remember that they are old and
-            # why — silently redrawing a stale percent is the failure this app
-            # exists to prevent.
-            self._last_error = error or "не удалось получить данные"
+        # Keep the old numbers on screen, but remember that they are old and
+        # why — silently redrawing a stale percent is the failure this app
+        # exists to prevent. A stale-cache fallback returns BOTH usage and an
+        # error, so the error is recorded independently of the numbers.
+        self._last_error = error if (error or usage) else "не удалось получить данные"
+        if usage and not error and self.timer.interval < 600:
+            # Fresh data — settle into slow polling to avoid rate limits
+            self.timer.stop()
+            self.timer.interval = 600
+            self.timer.start()
+
+        # Plan data is cached for hours, so this is nearly always a no-op read.
+        # A failure here must not touch the usage status line — the subscription
+        # row speaks for itself when it has nothing to show.
+        profile, _ = fetch_profile(allow_cache=allow_cache)
+        if profile:
+            self._profile = profile
 
         self.update_display()
 
@@ -412,6 +554,13 @@ class ClaudeUsageApp(rumps.App):
             self.menu["status"].title = f"⚠ данные {self._fmt_age(age)} назад"
         else:
             self.menu["status"].title = f"Обновлено {self._fmt_age(age)} назад"
+
+        # Subscription row — independent of the usage payload, so it is drawn
+        # before the no-data bail-out below.
+        sub_text, sub_warn = subscription_line(self._profile)
+        self.menu["subscription"].title = (
+            f"{'⚠ ' if sub_warn else ''}{sub_text}" if sub_text else "Подписка — нет данных"
+        )
 
         if not usage:
             # No successful fetch yet (e.g. rate-limited on startup)
